@@ -609,15 +609,19 @@ function toHex(rgb) {
    PHOTO — a JPEG has no palette, so pixels are recolored through a mask
    ===================================================================== */
 
+/* Rows [start, end) of the JPEG that are kept: it has black letterbox bars
+   (with a blurred edge) above and below. */
+const PHOTO_ROWS = [50, 979];
+
 /*
- * Each figure is grown from a seed point (fractions of width/height) over
- * pixels that match its hue: the yellow sunburst shares the front figure's
- * hue, and only connectivity tells them apart. Label 1 (back) takes
- * redTarget, label 2 (front) takes blueTarget.
+ * Each figure is grown from a seed point (fractions of the cropped
+ * width/height) over pixels that match its hue: the yellow sunburst shares
+ * the front figure's hue, and only connectivity tells them apart. Label 1
+ * (back) takes redTarget, label 2 (front) takes blueTarget.
  */
 const PHOTO_PEOPLE = [
-  { seed: [0.684, 0.547], hue: 0, tolerance: 18, minSaturation: 0.45, minValue: 0.05 },
-  { seed: [0.423, 0.625], hue: 51, tolerance: 15, minSaturation: 0.6, minValue: 0.4 },
+  { seed: [0.684, 0.55], hue: 0, tolerance: 18, minSaturation: 0.45, minValue: 0.05 },
+  { seed: [0.423, 0.636], hue: 51, tolerance: 15, minSaturation: 0.6, minValue: 0.4 },
 ];
 
 function analyzePhoto(pixels, width, height) {
@@ -840,11 +844,11 @@ if (typeof document !== "undefined") (function () {
     const image = new Image();
     image.onload = () => {
       const width = image.naturalWidth;
-      const height = image.naturalHeight;
+      const height = PHOTO_ROWS[1] - PHOTO_ROWS[0];
       ui.photoOut.width = width;
       ui.photoOut.height = height;
       const context = ui.photoOut.getContext("2d");
-      context.drawImage(image, 0, 0);
+      context.drawImage(image, 0, -PHOTO_ROWS[0]);
       const source = context.getImageData(0, 0, width, height).data;
       state.photo = { context, source, analysis: analyzePhoto(source, width, height), width, height };
       run();
