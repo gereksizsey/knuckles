@@ -202,6 +202,32 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
   .preset:hover { transform: none; outline: 1px solid var(--ink); }
 }
 
+.pattern {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.pattern-btn {
+  background: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--ink-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .04em;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.pattern-btn:hover { border-color: var(--chan); color: var(--ink); }
+.pattern-thumb {
+  width: 30px;
+  height: 30px;
+  object-fit: cover;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+}
+
 /* ---------- preview ---------- */
 
 .plate {
@@ -291,6 +317,12 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
                  aria-label="Arka kişinin yeni rengi, onaltılık">
         </div>
         <div class="presets" id="red-presets"></div>
+        <div class="pattern">
+          <button type="button" class="pattern-btn" id="red-pattern-pick">Desen fotoğrafı seç</button>
+          <img class="pattern-thumb" id="red-pattern-thumb" alt="Arka kişinin deseni" hidden>
+          <button type="button" class="pattern-btn" id="red-pattern-clear" hidden>Kaldır</button>
+          <input type="file" id="red-pattern-file" accept="image/*" hidden>
+        </div>
       </section>
 
       <section class="card card--channel card--blue" aria-labelledby="lbl-blue">
@@ -301,6 +333,12 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
                  aria-label="Ön kişinin yeni rengi, onaltılık">
         </div>
         <div class="presets" id="blue-presets"></div>
+        <div class="pattern">
+          <button type="button" class="pattern-btn" id="blue-pattern-pick">Desen fotoğrafı seç</button>
+          <img class="pattern-thumb" id="blue-pattern-thumb" alt="Ön kişinin deseni" hidden>
+          <button type="button" class="pattern-btn" id="blue-pattern-clear" hidden>Kaldır</button>
+          <input type="file" id="blue-pattern-file" accept="image/*" hidden>
+        </div>
       </section>
 
     </div>
@@ -508,8 +546,10 @@ function recolorGifBytes(sourceData, settings) {
   const data = new Uint8Array(sourceData);
   const stats = { colorTables: 0, paletteEntries: 0, redEntries: 0, blueEntries: 0 };
   const tables = [];
+  const frames = [];
   const packedFields = data[10];
   let offset = 13;
+  let transparent = -1; // from the Graphic Control Extension, applies to the next frame
 
   if (packedFields & 0x80) {
     const entryCount = 1 << ((packedFields & 0x07) + 1);
@@ -529,6 +569,9 @@ function recolorGifBytes(sourceData, settings) {
 
     if (introducer === 0x21) { // Extension block
       if (offset >= data.length) throw new Error("GIF eklenti bloğu yarıda bitiyor.");
+      if (data[offset] === 0xf9 && offset + 5 < data.length) {
+        transparent = data[offset + 2] & 0x01 ? data[offset + 5] : -1;
+      }
       offset += 1; // Extension label
       offset = skipSubBlocks(data, offset);
       continue;
@@ -541,6 +584,15 @@ function recolorGifBytes(sourceData, settings) {
         throw new Error("GIF görüntü tanımlayıcısı yarıda bitiyor.");
       }
       const imagePackedFields = data[descriptorEnd - 1];
+      const frame = {
+        left: data[offset] | (data[offset + 1] << 8),
+        top: data[offset + 2] | (data[offset + 3] << 8),
+        width: data[offset + 4] | (data[offset + 5] << 8),
+        height: data[offset + 6] | (data[offset + 7] << 8),
+        interlaced: (imagePackedFields & 0x40) !== 0,
+        table: packedFields & 0x80 ? 0 : -1, // index into `tables`
+        transparent,
+      };
       offset = descriptorEnd;
 
       if (imagePackedFields & 0x80) {
@@ -548,11 +600,17 @@ function recolorGifBytes(sourceData, settings) {
         offset = recolorColorTable(
           data, offset, entryCount, settings, stats, tables, "KARE " + frameIndex,
         );
+        frame.table = tables.length - 1;
       }
 
       if (offset >= data.length) throw new Error("GIF LZW kod boyutu bulunamadı.");
+      frame.minCodeSize = data[offset];
       offset += 1; // LZW minimum code size
+      frame.dataStart = offset;
       offset = skipSubBlocks(data, offset);
+      frame.dataEnd = offset;
+      frames.push(frame);
+      transparent = -1;
       continue;
     }
 
@@ -571,7 +629,7 @@ function recolorGifBytes(sourceData, settings) {
     warnings.push("Mavi ton aralığında hiçbir palet girdisi bulunamadı.");
   }
 
-  return { data, stats, tables, warnings };
+  return { data, stats, tables, frames, warnings };
 }
 
 /** Accept #RGB, #RRGGBB, RGB, or an R,G,B triplet. Mirrors parse_color(). */
@@ -603,6 +661,327 @@ function parseColor(value) {
 
 function toHex(rgb) {
   return "#" + rgb.map((c) => c.toString(16).padStart(2, "0").toUpperCase()).join("");
+}
+
+/* =====================================================================
+   PATTERNS — a picture instead of a flat color for one figure
+   ===================================================================== */
+
+/* A pattern is { data: RGBA bytes, width, height }. It is scaled to cover
+   the figure's bounding box, and each pixel then plays the role of the
+   target color in recoloredRgb(), so the figure's own shading survives. */
+
+function emptyBox() {
+  return [Infinity, Infinity, -Infinity, -Infinity];
+}
+
+function growBox(box, x, y) {
+  if (x < box[0]) box[0] = x;
+  if (y < box[1]) box[1] = y;
+  if (x > box[2]) box[2] = x;
+  if (y > box[3]) box[3] = y;
+}
+
+function finishBox(box) {
+  if (box[2] < box[0]) return null;
+  return { x: box[0], y: box[1], width: box[2] - box[0] + 1, height: box[3] - box[1] + 1 };
+}
+
+function samplePattern(pattern, box, x, y) {
+  const scale = Math.max(box.width / pattern.width, box.height / pattern.height);
+  const column = Math.floor((x - box.x - (box.width - pattern.width * scale) / 2) / scale);
+  const row = Math.floor((y - box.y - (box.height - pattern.height * scale) / 2) / scale);
+  const at = (Math.min(pattern.height - 1, Math.max(0, row)) * pattern.width +
+              Math.min(pattern.width - 1, Math.max(0, column))) * 4;
+  return [pattern.data[at], pattern.data[at + 1], pattern.data[at + 2]];
+}
+
+function concatBytes(parts) {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+/*
+ * GIF pixels are palette indices packed with LZW, and one palette entry is
+ * shared by many pixels, so a pattern cannot be painted into the palette
+ * alone. The figure's pixels are decoded, pointed at the palette entries that
+ * figure already owns (refilled with pattern colors) and encoded again. Every
+ * other pixel keeps its index: background, timing and transparency stay put.
+ */
+
+/** Image row of each stored row: interlaced GIFs store rows in four passes. */
+function storedRows(frame) {
+  const rows = [];
+  const passes = frame.interlaced ? [[0, 8], [4, 8], [2, 4], [1, 2]] : [[0, 1]];
+  for (const [start, step] of passes) {
+    for (let row = start; row < frame.height; row += step) rows.push(row);
+  }
+  return rows;
+}
+
+function lzwDecode(data, frame) {
+  const chunks = [];
+  for (let at = frame.dataStart; data[at]; at += data[at] + 1) {
+    chunks.push(data.subarray(at + 1, at + 1 + data[at]));
+  }
+  const bytes = concatBytes(chunks);
+  const out = new Uint8Array(frame.width * frame.height);
+  const clear = 1 << frame.minCodeSize;
+  const prefix = new Int32Array(4096);
+  const suffix = new Uint8Array(4096);
+  const first = new Uint8Array(4096);
+  const stack = new Uint8Array(4097);
+  for (let code = 0; code < clear; code += 1) {
+    suffix[code] = code;
+    first[code] = code;
+  }
+
+  let codeSize = frame.minCodeSize + 1;
+  let nextCode = clear + 2;
+  let previous = -1;
+  let written = 0;
+  let bits = 0;
+  let bitCount = 0;
+  let position = 0;
+  while (written < out.length) {
+    while (bitCount < codeSize) {
+      if (position >= bytes.length) return out; // truncated data: the rest stays index 0
+      bits |= bytes[position++] << bitCount;
+      bitCount += 8;
+    }
+    const code = bits & ((1 << codeSize) - 1);
+    bits >>>= codeSize;
+    bitCount -= codeSize;
+
+    if (code === clear) {
+      codeSize = frame.minCodeSize + 1;
+      nextCode = clear + 2;
+      previous = -1;
+      continue;
+    }
+    if (code === clear + 1) break;
+    if (previous === -1) {
+      out[written++] = suffix[code];
+      previous = code;
+      continue;
+    }
+
+    let top = 0;
+    let entry = code;
+    if (code >= nextCode) { // code not in the table yet: previous + its own first byte
+      stack[top++] = first[previous];
+      entry = previous;
+    }
+    while (entry > clear) {
+      stack[top++] = suffix[entry];
+      entry = prefix[entry];
+    }
+    stack[top++] = entry;
+
+    if (nextCode < 4096) {
+      prefix[nextCode] = previous;
+      suffix[nextCode] = first[code >= nextCode ? previous : code];
+      first[nextCode] = first[previous];
+      nextCode += 1;
+      if (nextCode === 1 << codeSize && codeSize < 12) codeSize += 1;
+    }
+    while (top && written < out.length) out[written++] = stack[--top];
+    previous = code;
+  }
+  return out;
+}
+
+/** LZW-encode indices into GIF sub-blocks, block terminator included. */
+function lzwEncode(indices, minCodeSize) {
+  const clear = 1 << minCodeSize;
+  const bytes = [];
+  const dictionary = new Map();
+  let codeSize = minCodeSize + 1;
+  let nextCode = clear + 2;
+  let bits = 0;
+  let bitCount = 0;
+  const emit = (code) => {
+    bits |= code << bitCount;
+    bitCount += codeSize;
+    while (bitCount >= 8) {
+      bytes.push(bits & 0xff);
+      bits >>>= 8;
+      bitCount -= 8;
+    }
+  };
+
+  emit(clear);
+  let current = indices[0];
+  for (let i = 1; i < indices.length; i += 1) {
+    const key = current * 256 + indices[i];
+    const known = dictionary.get(key);
+    if (known !== undefined) {
+      current = known;
+      continue;
+    }
+    emit(current);
+    if (nextCode < 4096) {
+      dictionary.set(key, nextCode);
+      nextCode += 1;
+      if (nextCode > 1 << codeSize) codeSize += 1;
+    } else {
+      emit(clear);
+      dictionary.clear();
+      codeSize = minCodeSize + 1;
+      nextCode = clear + 2;
+    }
+    current = indices[i];
+  }
+  emit(current);
+  emit(clear + 1);
+  if (bitCount > 0) bytes.push(bits & 0xff);
+
+  const out = [];
+  for (let at = 0; at < bytes.length; at += 255) {
+    const block = bytes.slice(at, at + 255);
+    out.push(block.length, ...block);
+  }
+  out.push(0);
+  return Uint8Array.from(out);
+}
+
+/** Reduce colors to at most `count` averages by splitting the widest box (sorts in place). */
+function medianCut(colors, count) {
+  const describe = (items) => {
+    let widest = -1;
+    let channel = 0;
+    for (let c = 0; c < 3; c += 1) {
+      let low = 255;
+      let high = 0;
+      for (const color of items) {
+        if (color[c] < low) low = color[c];
+        if (color[c] > high) high = color[c];
+      }
+      if (high - low > widest) {
+        widest = high - low;
+        channel = c;
+      }
+    }
+    return { items, widest, channel };
+  };
+
+  const boxes = [describe(colors)];
+  while (boxes.length < count) {
+    let pick = 0;
+    boxes.forEach((box, index) => { if (box.widest > boxes[pick].widest) pick = index; });
+    const { items, widest, channel } = boxes[pick];
+    if (widest <= 0) break;
+    items.sort((a, b) => a[channel] - b[channel]);
+    const middle = items.length >> 1;
+    boxes.splice(pick, 1, describe(items.slice(0, middle)), describe(items.slice(middle)));
+  }
+  return boxes.map(({ items }) => [0, 1, 2].map((c) =>
+    Math.round(items.reduce((total, color) => total + color[c], 0) / items.length)));
+}
+
+function nearestColor(palette, color) {
+  let best = 0;
+  let bestDistance = Infinity;
+  palette.forEach((entry, index) => {
+    const distance = (entry[0] - color[0]) ** 2 + (entry[1] - color[1]) ** 2 + (entry[2] - color[2]) ** 2;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  });
+  return best;
+}
+
+/** Decode every frame once and find where each figure sits on the screen. */
+function analyzeGif(sourceData, frames, tables) {
+  const boxes = [null, emptyBox(), emptyBox()];
+  const indices = frames.map((frame) => {
+    const pixels = lzwDecode(sourceData, frame);
+    const table = tables[frame.table];
+    if (!table) return pixels;
+    const rows = storedRows(frame);
+    for (let i = 0; i < pixels.length; i += 1) {
+      const label = pixels[i] === frame.transparent ? 0 : table.marks[pixels[i]];
+      if (label) growBox(boxes[label], frame.left + (i % frame.width), frame.top + rows[(i / frame.width) | 0]);
+    }
+    return pixels;
+  });
+  return { indices, boxes: boxes.map((box) => box && finishBox(box)) };
+}
+
+/**
+ * Pattern colors for every figure pixel, squeezed (median cut) into the
+ * palette entries that figure owns in each table, plus the re-encoded frames.
+ * It depends only on the patterns, so it is rebuilt when one changes and not
+ * on every color-picker move. patterns = [null, back, front].
+ */
+function buildGifPatternLayer(frames, tables, analysis, patterns) {
+  const paletteWrites = [];
+  const indices = analysis.indices.map((pixels) => pixels.slice());
+  const changed = new Set();
+
+  tables.forEach((table, tableIndex) => {
+    const users = frames.map((frame, f) => f).filter((f) => frames[f].table === tableIndex);
+    const transparent = new Set(users.map((f) => frames[f].transparent));
+    [1, 2].forEach((label) => {
+      const pattern = patterns[label];
+      const box = analysis.boxes[label];
+      if (!pattern || !box) return;
+      const slots = [];
+      table.marks.forEach((mark, entry) => {
+        if (mark === label && !transparent.has(entry)) slots.push(entry);
+      });
+      if (!slots.length) return;
+
+      const colors = [];
+      const hits = []; // frame, pixel pairs in the same order as colors
+      users.forEach((f) => {
+        const frame = frames[f];
+        const rows = storedRows(frame);
+        const pixels = analysis.indices[f];
+        for (let i = 0; i < pixels.length; i += 1) {
+          const entry = pixels[i];
+          if (entry === frame.transparent || table.marks[entry] !== label) continue;
+          const source = [table.before[entry * 3], table.before[entry * 3 + 1], table.before[entry * 3 + 2]];
+          const x = frame.left + (i % frame.width);
+          const y = frame.top + rows[(i / frame.width) | 0];
+          colors.push(recoloredRgb(source, samplePattern(pattern, box, x, y)));
+          hits.push(f, i);
+        }
+      });
+
+      const palette = medianCut(colors.slice(), slots.length);
+      palette.forEach((rgb, n) => paletteWrites.push([table.offset + slots[n] * 3, rgb]));
+      colors.forEach((rgb, n) => {
+        indices[hits[2 * n]][hits[2 * n + 1]] = slots[nearestColor(palette, rgb)];
+        changed.add(hits[2 * n]);
+      });
+    });
+  });
+
+  return {
+    paletteWrites,
+    frameData: frames.map((frame, f) => (changed.has(f) ? lzwEncode(indices[f], frame.minCodeSize) : null)),
+  };
+}
+
+/** Lay a pattern layer over a palette-recolored GIF of the same structure. */
+function applyGifPatternLayer(data, frames, layer) {
+  layer.paletteWrites.forEach(([offset, rgb]) => data.set(rgb, offset));
+  const parts = [];
+  let cursor = 0;
+  frames.forEach((frame, f) => {
+    if (!layer.frameData[f]) return;
+    parts.push(data.subarray(cursor, frame.dataStart), layer.frameData[f]);
+    cursor = frame.dataEnd;
+  });
+  parts.push(data.subarray(cursor));
+  return concatBytes(parts);
 }
 
 /* =====================================================================
@@ -671,7 +1050,11 @@ function analyzePhoto(pixels, width, height) {
       }
     }
   }
-  return { mask, saturation, value };
+  const boxes = [null, emptyBox(), emptyBox()];
+  for (let i = 0; i < count; i += 1) {
+    if (mask[i]) growBox(boxes[mask[i]], i % width, (i / width) | 0);
+  }
+  return { mask, saturation, value, width, boxes: boxes.map((box) => box && finishBox(box)) };
 }
 
 /**
@@ -680,12 +1063,18 @@ function analyzePhoto(pixels, width, height) {
  * Uint8ClampedArray stores with round-half-even and clamping, like roundHalfEven().
  */
 function recolorPhotoPixels(pixels, photo, settings) {
-  const { mask, saturation, value } = photo;
+  const { mask, saturation, value, width, boxes } = photo;
   const targets = [null, settings.redTarget, settings.blueTarget]
     .map((rgb) => rgb && rgbToHsv(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255));
+  const patterns = [null, settings.redPattern, settings.bluePattern];
   for (let i = 0; i < mask.length; i += 1) {
-    if (!mask[i]) continue;
-    const [hue, targetSaturation, targetValue] = targets[mask[i]];
+    const label = mask[i];
+    if (!label) continue;
+    let [hue, targetSaturation, targetValue] = targets[label];
+    if (patterns[label]) {
+      const [r, g, b] = samplePattern(patterns[label], boxes[label], i % width, (i / width) | 0);
+      [hue, targetSaturation, targetValue] = rgbToHsv(r / 255, g / 255, b / 255);
+    }
     const rgb = hsvToRgb(hue, saturation[i] * targetSaturation, value[i] * targetValue);
     const at = i * 4;
     pixels[at] = rgb[0] * 255;
@@ -696,7 +1085,10 @@ function recolorPhotoPixels(pixels, photo, settings) {
 
 /* Node test hook — ignored in the browser. */
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { recolorGifBytes, parseColor, DEFAULTS, analyzePhoto, recolorPhotoPixels };
+  module.exports = {
+    recolorGifBytes, parseColor, DEFAULTS, analyzePhoto, recolorPhotoPixels,
+    lzwDecode, lzwEncode, analyzeGif, buildGifPatternLayer, applyGifPatternLayer,
+  };
 }
 
 /* =====================================================================
@@ -722,7 +1114,17 @@ if (typeof document !== "undefined") (function () {
     photoOut: el("photo-out"), photoDownload: el("photo-download"),
   };
 
-  const state = { sourceBytes: null, outputUrl: null, photo: null };
+  const PATTERN_MAX = 1024; // longest side a pattern photo is scaled down to
+
+  const state = {
+    sourceBytes: null,
+    outputUrl: null,
+    photo: null,
+    gif: null,      // frames, tables and decoded pixels of the source GIF
+    gifLayer: null, // pattern layer for the GIF, rebuilt only when a pattern changes
+    patterns: { red: null, blue: null },
+    patternUrls: { red: null, blue: null },
+  };
 
   /* ---------- color inputs ---------- */
 
@@ -778,6 +1180,59 @@ if (typeof document !== "undefined") (function () {
     field.value = hex;
     picker.value = hex.toLowerCase();
     field.setAttribute("aria-invalid", "false");
+    clearPattern(which); // picking a color switches that person back from pattern to color
+  }
+
+  /* ---------- patterns ---------- */
+
+  function patternsChanged() {
+    const { red, blue } = state.patterns;
+    const { frames, tables, analysis } = state.gif;
+    state.gifLayer = red || blue ? buildGifPatternLayer(frames, tables, analysis, [null, red, blue]) : null;
+    schedule();
+  }
+
+  function showPattern(which, url) {
+    if (state.patternUrls[which]) URL.revokeObjectURL(state.patternUrls[which]);
+    state.patternUrls[which] = url;
+    const thumb = el(which + "-pattern-thumb");
+    thumb.hidden = !url;
+    if (url) thumb.src = url;
+    else thumb.removeAttribute("src");
+    el(which + "-pattern-clear").hidden = !url;
+  }
+
+  function loadPattern(which, file) {
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      const scale = Math.min(1, PATTERN_MAX / Math.max(image.naturalWidth, image.naturalHeight));
+      const width = Math.max(1, Math.round(image.naturalWidth * scale));
+      const height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#FFFFFF"; // transparent parts of a PNG read as white, not black
+      context.fillRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      state.patterns[which] = { data: context.getImageData(0, 0, width, height).data, width, height };
+      showPattern(which, url);
+      patternsChanged();
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      ui.notice.textContent = "Desen fotoğrafı okunamadı.";
+    };
+    image.src = url;
+  }
+
+  function clearPattern(which) {
+    if (!state.patterns[which]) return;
+    state.patterns[which] = null;
+    showPattern(which, null);
+    patternsChanged();
   }
 
   /* ---------- pipeline ---------- */
@@ -792,7 +1247,10 @@ if (typeof document !== "undefined") (function () {
       ui.notice.textContent = "Rengi #RRGGBB veya R,G,B biçiminde girin.";
       return;
     }
-    const settings = { ...DEFAULTS, redTarget, blueTarget };
+    const settings = {
+      ...DEFAULTS, redTarget, blueTarget,
+      redPattern: state.patterns.red, bluePattern: state.patterns.blue,
+    };
 
     let result;
     try {
@@ -812,7 +1270,10 @@ if (typeof document !== "undefined") (function () {
     root.style.setProperty("--ch-blue-ui", uiSafe(settings.blueTarget) || "var(--line-strong)");
 
     if (state.outputUrl) URL.revokeObjectURL(state.outputUrl);
-    state.outputUrl = URL.createObjectURL(new Blob([result.data], { type: "image/gif" }));
+    const gifBytes = state.gifLayer
+      ? applyGifPatternLayer(result.data, result.frames, state.gifLayer)
+      : result.data;
+    state.outputUrl = URL.createObjectURL(new Blob([gifBytes], { type: "image/gif" }));
     ui.imgOut.src = state.outputUrl;
 
     if (state.photo) {
@@ -837,6 +1298,8 @@ if (typeof document !== "undefined") (function () {
       bytes[index] = binary.charCodeAt(index);
     }
     state.sourceBytes = bytes;
+    const { frames, tables } = recolorGifBytes(bytes, { ...DEFAULTS, redTarget: [0, 0, 0], blueTarget: [0, 0, 0] });
+    state.gif = { frames, tables, analysis: analyzeGif(bytes, frames, tables) };
     run();
   }
 
@@ -879,12 +1342,22 @@ if (typeof document !== "undefined") (function () {
   });
 
   [["red", ui.redHex], ["blue", ui.blueHex]].forEach(([which, field]) => {
-    field.addEventListener("input", schedule);
+    field.addEventListener("input", () => { clearPattern(which); schedule(); });
     field.addEventListener("change", () => {
       const rgb = currentColor(which);
       if (rgb) syncChannel(which, toHex(rgb));
       schedule();
     });
+  });
+
+  ["red", "blue"].forEach((which) => {
+    const file = el(which + "-pattern-file");
+    el(which + "-pattern-pick").addEventListener("click", () => file.click());
+    file.addEventListener("change", () => {
+      loadPattern(which, file.files[0]);
+      file.value = ""; // so choosing the same photo again still fires "change"
+    });
+    el(which + "-pattern-clear").addEventListener("click", () => clearPattern(which));
   });
 
   ui.download.addEventListener("click", () => {
