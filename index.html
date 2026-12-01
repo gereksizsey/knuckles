@@ -24,11 +24,11 @@
      `-ui` is the same hue clamped into a band that stays legible on both
      grounds, for hairlines and focus rings; the raw value drives large fills.
      `-ink` is the contrast-matched text color for a filled face. */
-  --ch-red: #22C55E;
-  --ch-blue: #A855F7;
-  --ch-red-ui: #22C55E;
-  --ch-blue-ui: #A855F7;
-  --ch-red-ink: #14161C;
+  --ch-red: #FF0000;
+  --ch-blue: #0000FF;
+  --ch-red-ui: #D60000;
+  --ch-blue-ui: #0000D6;
+  --ch-red-ink: #FFFFFF;
   --ch-blue-ink: #FFFFFF;
 
   --mono: ui-monospace, "Cascadia Code", "Cascadia Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -217,7 +217,8 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
   background-position: 0 0, 8px 8px;
   display: grid;
   place-items: center;
-  min-height: 200px;
+  width: min(100%, 400px);
+  aspect-ratio: 1;
 }
 .plate img {
   display: block;
@@ -276,8 +277,8 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
       <section class="card card--channel card--red" aria-labelledby="lbl-red">
         <p class="eyebrow" id="lbl-red">Arka kişi</p>
         <div class="color-row">
-          <input type="color" id="red-picker" value="#22C55E" aria-label="Arka kişinin yeni rengi">
-          <input type="text" class="hex" id="red-hex" value="#22C55E" spellcheck="false"
+          <input type="color" id="red-picker" value="#FF0000" aria-label="Arka kişinin yeni rengi">
+          <input type="text" class="hex" id="red-hex" value="#FF0000" spellcheck="false"
                  aria-label="Arka kişinin yeni rengi, onaltılık">
         </div>
         <div class="presets" id="red-presets"></div>
@@ -286,8 +287,8 @@ input[type="color"]::-moz-color-swatch { border: none; border-radius: 1px; }
       <section class="card card--channel card--blue" aria-labelledby="lbl-blue">
         <p class="eyebrow" id="lbl-blue">Ön kişi</p>
         <div class="color-row">
-          <input type="color" id="blue-picker" value="#A855F7" aria-label="Ön kişinin yeni rengi">
-          <input type="text" class="hex" id="blue-hex" value="#A855F7" spellcheck="false"
+          <input type="color" id="blue-picker" value="#0000FF" aria-label="Ön kişinin yeni rengi">
+          <input type="text" class="hex" id="blue-hex" value="#0000FF" spellcheck="false"
                  aria-label="Ön kişinin yeni rengi, onaltılık">
         </div>
         <div class="presets" id="blue-presets"></div>
